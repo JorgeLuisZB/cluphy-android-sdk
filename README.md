@@ -24,7 +24,7 @@ and in your app module:
 
 ```kotlin
 dependencies {
-    implementation("com.github.JorgeLuisZB:uxtracker-android-sdk:1.0.0-beta.1")
+    implementation("com.github.JorgeLuisZB:uxtracker-android-sdk:1.0.0-beta.2")
 }
 ```
 
@@ -109,4 +109,4 @@ UXTRACKER_E2E_SERVER_URL=http://localhost:7002 UXTRACKER_E2E_WRITE_KEY=uxt_pk_te
   ./gradlew :uxtracker:testDebugUnitTest --tests '*LiveBackendTest*'   # against a running backend
 ```
 
-Releases: bump `uxtrackerVersion` in `gradle.properties`, tag it (e.g. `1.0.0-beta.1`) and JitPack builds it.
+Releases: bump `uxtrackerVersion` in `gradle.properties`, tag it (e.g. `1.0.0-beta.2`) and JitPack builds it.
