@@ -91,6 +91,8 @@ advertising ids, Android ID, IP addresses, location or contacts, and never reque
   the background.
 - Server errors and network failures retry with exponential backoff (up to 5 minutes); `429` waits for
   `Retry-After`; an invalid key stops sending until the next launch without deleting events.
+- Events leave the queue only when UxTracker itself answers that it received or refused them. Any other answer, such
+  as a wrong `serverUrl`, a proxy or a Wi-Fi sign-in page, keeps them, logs an error and is retried with the same backoff.
 - Invalid properties (unsupported types, NaN, keys starting with `$`, nesting deeper than 3) are dropped with a
   warning; strings over 8,192 characters are truncated.
 

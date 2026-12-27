@@ -1,6 +1,7 @@
 package com.wzagroup.uxtracker.internal
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlin.random.Random
@@ -16,6 +17,10 @@ class UploaderTest {
     private val library = LibraryInfo("uxtracker-flutter", "1.0.0", "uxtracker-android/1.0.0")
     private val uploader = Uploader("https://ingest.test/v1/batch", "uxt_pk_test_mx_key", library, queue, transport,
         context, clock, runner, logger, Random(42))
+
+    private companion object {
+        const val TOO_LARGE = "{\"error\":{\"code\":\"payload_too_large\",\"message\":\"x\"}}"
+    }
 
     private fun enqueue(count: Int, size: Int = 10) = repeat(count) {
         queue.add("{\"event_id\":\"$it\",\"pad\":\"${"x".repeat(size)}\"}")
@@ -114,9 +119,7 @@ class UploaderTest {
     @Test
     fun tooLargeSplitsTheBatchAndFinallyDropsASingleEvent() {
         enqueue(4)
-        transport.respond(413)
-        transport.respond(413)
-        transport.respond(413)
+        repeat(3) { transport.respond(413, TOO_LARGE) }
         uploader.flush()
 
         // 4 → 2 → 1 refused → that event dropped, then the rest goes through.
@@ -132,6 +135,66 @@ class UploaderTest {
 
         assertEquals(0, queue.count())
         assertEquals(1, transport.requests.size)
+    }
+
+    @Test
+    fun answersThatAreNotFromUxTrackerKeepTheEvents() {
+        val page = "<html><body>Sign in to the Wi-Fi</body></html>"
+        val answers = listOf(
+            200 to page, 200 to null, 200 to "", 200 to "{}", 200 to "[]", 200 to "{\"accepted\":\"yes\"}",
+            204 to null, 302 to null, 400 to page, 401 to page, 403 to page, 404 to page, 405 to null, 415 to "{\"error\":\"nope\"}",
+            404 to "{\"error\":{\"code\":\"not_found\",\"message\":\"x\"}}",
+        )
+        enqueue(2)
+        answers.forEach { (status, body) -> transport.respond(status, body) }
+        uploader.flush()
+
+        answers.forEachIndexed { index, (status, body) ->
+            assertEquals("$status $body", index + 1, transport.requests.size)
+            assertEquals("$status $body", 2, queue.count())
+            runner.advance(300_000)
+        }
+        assertFalse(uploader.isDisabled)
+        assertEquals(0, queue.count())
+    }
+
+    @Test
+    fun aWrongServerUrlIsLoggedOnceNotOnEveryRetry() {
+        enqueue(1)
+        repeat(3) { transport.respond(404, "<h1>Not found</h1>") }
+        uploader.flush()
+        repeat(2) { runner.advance(300_000) }
+
+        assertEquals(3, transport.requests.size)
+        assertTrue(logger.errors.single().contains("https://ingest.test/v1/batch"))
+
+        runner.advance(300_000)
+        assertEquals(0, queue.count())
+    }
+
+    @Test
+    fun aProxyThatRefusesTheSizeNeverDropsTheEvent() {
+        enqueue(2)
+        repeat(2) { transport.respond(413, "<html>Request Entity Too Large</html>") }
+        uploader.flush()
+
+        assertEquals(listOf(2, 1), transport.requests.indices.map { transport.eventsOf(it).length() })
+        assertEquals(2, queue.count())
+        runner.advance(300_000)
+        assertEquals(0, queue.count())
+    }
+
+    @Test
+    fun aStrangeRetryAfterNeitherLoopsNorStopsSendingForever() {
+        listOf(-5L to 1_000L, 0L to 1_000L, Long.MAX_VALUE to 3_600_000L).forEach { (retryAfter, wait) ->
+            enqueue(1)
+            transport.respond(429, retryAfter = retryAfter)
+            uploader.flush()
+
+            assertEquals(wait, runner.nextDelay())
+            runner.advance(wait)
+            assertEquals(0, queue.count())
+        }
     }
 
     @Test

@@ -7,6 +7,7 @@ import kotlin.random.Random
 
 /**
  * Sends the queue in FIFO batches and applies the protocol's response rules (§5.1) and retry policy (§10.4).
+ * Events leave the queue only when UxTracker itself says so: any other answer keeps them for a later try.
  * All methods run on the upload [TaskRunner], one request at a time.
  */
 internal class Uploader(
@@ -62,49 +63,59 @@ internal class Uploader(
     }
 
     /** @return true to keep sending */
-    private fun handle(response: HttpResponse, batch: List<QueuedEvent>, now: Long): Boolean = when (response.status) {
-        200 -> {
-            queue.remove(batch.map { it.id })
-            attempt = 0
-            // After a 413 split, grow back so a large backlog isn't sent one event at a time.
-            maxBatchEvents = minOf(MAX_BATCH_EVENTS, maxBatchEvents * 2)
-            logRejections(response.body)
-            true
-        }
-        413 -> {
-            if (batch.size == 1) {
+    private fun handle(response: HttpResponse, batch: List<QueuedEvent>, now: Long): Boolean {
+        val body = jsonOrNull(response.body)
+        val refused = body?.optJSONObject("error")?.has("code") == true
+        return when {
+            response.status == 200 && body?.opt("accepted") is Number -> {
+                queue.remove(batch.map { it.id })
+                attempt = 0
+                // After a 413 split, grow back so a large backlog isn't sent one event at a time.
+                maxBatchEvents = minOf(MAX_BATCH_EVENTS, maxBatchEvents * 2)
+                logRejections(body)
+                true
+            }
+            // Smaller batches lose nothing, whoever refused this one.
+            response.status == 413 && batch.size > 1 -> {
+                maxBatchEvents = batch.size / 2
+                true
+            }
+            response.status == 413 && refused -> {
                 logger.warn("Dropping an event the server refuses as too large")
                 queue.remove(batch.map { it.id })
-            } else {
-                maxBatchEvents = maxOf(1, batch.size / 2)
+                true
             }
-            true
-        }
-        401, 403 -> {
-            disabled.set(true)
-            logger.error("Server refused the write key (${response.status}): ${response.body}. Sending stops until the app restarts; events are kept.")
-            false
-        }
-        429 -> {
-            val waitSeconds = response.retryAfterSeconds ?: DEFAULT_RETRY_AFTER_SECONDS
-            notBeforeMillis = now + waitSeconds * 1000
-            logger.debug("Rate limited; retrying in ${waitSeconds}s")
-            scheduleRetry(waitSeconds * 1000)
-            false
-        }
-        in 500..599 -> {
-            backOff(now)
-            false
-        }
-        in 400..499 -> {
-            // Malformed batch: retrying can't fix it (§5.1).
-            logger.error("Server rejected a batch of ${batch.size} events (${response.status}): ${response.body}")
-            queue.remove(batch.map { it.id })
-            true
-        }
-        else -> {
-            backOff(now)
-            false
+            (response.status == 401 || response.status == 403) && refused -> {
+                disabled.set(true)
+                logger.error("Server refused the write key (${response.status}): ${response.body}. Sending stops until the app restarts; events are kept.")
+                false
+            }
+            (response.status == 400 || response.status == 415) && refused -> {
+                // Malformed batch: retrying can't fix it (§5.1).
+                logger.error("Server rejected a batch of ${batch.size} events (${response.status}): ${response.body}")
+                queue.remove(batch.map { it.id })
+                true
+            }
+            response.status == 429 -> {
+                val waitSeconds = (response.retryAfterSeconds ?: DEFAULT_RETRY_AFTER_SECONDS).coerceIn(1, MAX_RETRY_AFTER_SECONDS)
+                notBeforeMillis = now + waitSeconds * 1000
+                logger.debug("Rate limited; retrying in ${waitSeconds}s")
+                scheduleRetry(waitSeconds * 1000)
+                false
+            }
+            response.status in 500..599 -> {
+                backOff(now)
+                false
+            }
+            else -> {
+                // A wrong serverUrl, or a proxy or a Wi-Fi sign-in page that answered instead of UxTracker.
+                // Only the first one is logged as an error, not every retry.
+                if (attempt == 0) {
+                    logger.error("The answer (${response.status}) isn't from UxTracker's ingestion endpoint. Check serverUrl: $batchUrl. Events are kept.")
+                }
+                backOff(now)
+                false
+            }
         }
     }
 
@@ -150,9 +161,10 @@ internal class Uploader(
         }
     }
 
-    private fun logRejections(body: String?) {
-        if (body.isNullOrEmpty()) return
-        val rejected = runCatching { JSONObject(body).optJSONArray("rejected") }.getOrNull() ?: return
+    private fun jsonOrNull(body: String?): JSONObject? = body?.let { runCatching { JSONObject(it) }.getOrNull() }
+
+    private fun logRejections(body: JSONObject) {
+        val rejected = body.optJSONArray("rejected") ?: return
         for (i in 0 until rejected.length()) {
             val item = rejected.optJSONObject(i) ?: continue
             logger.warn("Server rejected event ${item.optString("event_id")}: ${item.optString("code")} (${item.optString("message")})")
@@ -165,5 +177,6 @@ internal class Uploader(
         const val ENVELOPE_OVERHEAD_BYTES = 64
         const val MAX_BACKOFF_SECONDS = 300L
         const val DEFAULT_RETRY_AFTER_SECONDS = 60L
+        const val MAX_RETRY_AFTER_SECONDS = 3_600L
     }
 }
