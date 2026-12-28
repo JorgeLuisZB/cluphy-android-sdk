@@ -23,7 +23,7 @@ internal interface Logger {
     fun error(message: String, error: Throwable? = null)
 }
 
-/** Serial background work. Tasks never throw into the host app (ingestion protocol §10.5). */
+/** Serial background work. Tasks never throw into the host app. */
 internal interface TaskRunner {
     fun execute(task: () -> Unit)
     fun schedule(delayMillis: Long, task: () -> Unit)

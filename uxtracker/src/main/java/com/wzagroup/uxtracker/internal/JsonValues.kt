@@ -1,11 +1,21 @@
 package com.wzagroup.uxtracker.internal
 
+import android.annotation.SuppressLint
+import android.net.Uri
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.URI
+import java.net.URL
+import java.time.Instant
+import java.time.LocalDate
+import java.time.LocalDateTime
+import java.time.OffsetDateTime
+import java.time.ZonedDateTime
 import java.util.Date
+import java.util.UUID
 
 /**
- * Converts host-app values to protocol-valid JSON (§4.3, §3.2) instead of letting the server reject events.
+ * Converts host-app values to JSON that the server accepts, instead of letting it reject the events.
  * Invalid entries are dropped with a warning; long strings are truncated. Never throws.
  */
 internal class JsonValues(private val logger: Logger) {
@@ -31,7 +41,7 @@ internal class JsonValues(private val logger: Logger) {
     /** @return the JSON value, [JSONObject.NULL] for null, or null when the value must be dropped */
     private fun convert(value: Any?, depth: Int, path: String): Any? = when (value) {
         null -> JSONObject.NULL
-        is String -> if (value.length > MAX_STRING_LENGTH) value.substring(0, MAX_STRING_LENGTH) else value
+        is String -> value.take(MAX_STRING_LENGTH)
         is Boolean -> value
         is Double -> finite(value.isFinite(), value, path)
         is Float -> finite(value.isFinite(), value.toDouble(), path)
@@ -39,6 +49,8 @@ internal class JsonValues(private val logger: Logger) {
         is Char -> value.toString()
         is Date -> Iso8601.format(value.time)
         is Enum<*> -> value.name
+        is Uri, is URI, is URL -> value.toString().take(MAX_STRING_LENGTH)
+        is UUID -> value.toString()
         is Map<*, *> -> container(depth, path) {
             val obj = JSONObject()
             for ((k, v) in value) {
@@ -51,9 +63,10 @@ internal class JsonValues(private val logger: Logger) {
         is Array<*> -> container(depth, path) { array(value.asList(), depth, path) }
         is IntArray -> container(depth, path) { array(value.toList(), depth, path) }
         is LongArray -> container(depth, path) { array(value.toList(), depth, path) }
+        is FloatArray -> container(depth, path) { array(value.toList(), depth, path) }
         is DoubleArray -> container(depth, path) { array(value.toList(), depth, path) }
-        else -> {
-            logger.warn("$path dropped: ${value.javaClass.simpleName} can't be sent; use strings, numbers, booleans, maps or lists")
+        else -> JavaTime.toText(value) ?: run {
+            logger.warn("$path dropped: ${value.javaClass.simpleName} can't be sent; use strings, numbers, booleans, dates, maps or lists")
             null
         }
     }
@@ -93,4 +106,25 @@ internal class JsonValues(private val logger: Logger) {
         const val MAX_DEPTH = 3
         val RESERVED_PROPERTY_KEYS = setOf("\$screen_name", "\$url", "\$path", "\$referrer", "\$title")
     }
+}
+
+/** Apart from the rest because phones before Android 8 don't have these classes. */
+private object JavaTime {
+
+    private val exists = runCatching { Class.forName("java.time.Instant") }.isSuccess
+
+    /** Null for what isn't a date. */
+    @SuppressLint("NewApi")
+    fun toText(value: Any): String? = when {
+        !exists -> null
+        value is Instant -> format(value)
+        value is OffsetDateTime -> format(value.toInstant())
+        value is ZonedDateTime -> format(value.toInstant())
+        // They don't say in which time zone.
+        value is LocalDate || value is LocalDateTime -> value.toString()
+        else -> null
+    }
+
+    @SuppressLint("NewApi")
+    private fun format(instant: Instant): String? = runCatching { Iso8601.format(instant.toEpochMilli()) }.getOrNull()
 }

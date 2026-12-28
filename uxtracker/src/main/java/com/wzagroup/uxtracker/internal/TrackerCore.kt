@@ -4,9 +4,10 @@ import com.wzagroup.uxtracker.UxTrackerConfig
 import org.json.JSONObject
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
 
 /**
- * The SDK's behaviour (ingestion protocol §7, §8, §9, §10). Platform-free so it can be tested on the JVM.
+ * The SDK's behaviour. Platform-free so it can be tested on the JVM.
  *
  * Threading: every state change and queue write runs on [stateRunner], in call order; sending runs on
  * [uploadRunner]. Public calls capture their timestamp on the caller's thread and return immediately.
@@ -25,31 +26,46 @@ internal class TrackerCore(
     private val flushPending = AtomicBoolean(false)
     private var lastActivityPersistedAt = 0L
     private var lastActivityAt = 0L
+    /** Off while the person hasn't accepted: nothing is stored or recorded. */
+    private var recording = false
+    /** The `from_background` of the opening that couldn't be recorded, while the app is still open. */
+    private var missedOpening: Boolean? = null
 
+    // What the app reads. They change in the caller's thread, so they are right as soon as each call returns.
     @Volatile private var optedOut = config.optOutByDefault
+    /** Null while nothing has been stored. */
     @Volatile var distinctId: String? = null
         private set
 
     fun start(appInForeground: Boolean, at: Long) {
-        // Read (and, on first launch, create) the identity on the caller's thread, so distinctId and isOptedOut
-        // are right as soon as initialize returns. Writes still happen in order on the state thread.
-        val newAnonymousId = if (state.anonymousId == null) newId() else null
-        distinctId = state.distinctId ?: newAnonymousId
         optedOut = state.optedOut ?: config.optOutByDefault
-        stateRunner.execute { startOnStateThread(appInForeground, at, newAnonymousId) }
+        distinctId = state.distinctId
+        val accepted = !optedOut
+        val newAnonymousId = if (accepted) createIdentity() else null
+        stateRunner.execute {
+            lastActivityAt = state.lastActivityAt ?: 0L
+            if (accepted) begin(at, newAnonymousId) else queue.clear()
+            if (appInForeground) foreground(at, fromBackground = false)
+            scheduleTimer()
+            requestFlush() // whatever the last run couldn't send
+            logger.debug("Started: distinct_id=$distinctId session_id=${state.sessionId} opted_out=$optedOut queued=${queue.count()}")
+        }
     }
 
-    private fun startOnStateThread(appInForeground: Boolean, at: Long, newAnonymousId: String?) {
-        val firstLaunch = newAnonymousId != null
-        if (firstLaunch) {
+    /** @return the new anonymous id, or null when there is an identity already */
+    private fun createIdentity(): String? = if (distinctId == null) newId().also { distinctId = it } else null
+
+    /** @param newAnonymousId only the first time, which counts as the installation */
+    private fun begin(at: Long, newAnonymousId: String?) {
+        recording = true
+        if (newAnonymousId != null) {
             state.anonymousId = newAnonymousId
         }
-        lastActivityAt = state.lastActivityAt ?: 0L
         ensureSession(at)
 
         val current = contextProvider.appVersion()
-        if (config.trackAppLifecycle && !optedOut) {
-            if (firstLaunch) {
+        if (config.trackAppLifecycle) {
+            if (newAnonymousId != null) {
                 enqueueTrack("\$app_installed", JSONObject(), at)
             } else if (state.lastAppVersion != null && (state.lastAppVersion != current.version || state.lastAppBuild != current.build)) {
                 enqueueTrack("\$app_updated", JSONObject()
@@ -59,30 +75,25 @@ internal class TrackerCore(
         }
         state.lastAppVersion = current.version
         state.lastAppBuild = current.build
-
-        if (appInForeground) {
-            foreground(at, fromBackground = false)
-        }
-        scheduleTimer()
-        requestFlush() // whatever the last run couldn't send
-        logger.debug("Started: distinct_id=$distinctId session_id=${state.sessionId} opted_out=$optedOut queued=${queue.count()}")
     }
 
-    // ─── Public API (§10.2) ─────────────────────────────────────────────────
+    // ─── Public API ─────────────────────────────────────────────────────────
 
     fun track(name: String, properties: Map<String, Any?>?, at: Long) {
         val props = json.properties(properties, "properties")
         stateRunner.execute {
-            if (optedOut) return@execute
-            if (!validName(name)) return@execute
-            enqueueTrack(name, props, at)
+            if (recording && validName(name)) enqueueTrack(name, props, at)
         }
     }
 
     fun screen(name: String, properties: Map<String, Any?>?, at: Long) {
         val props = json.properties(properties, "properties")
         stateRunner.execute {
-            if (optedOut) return@execute
+            if (!recording) return@execute
+            if (name.isBlank()) {
+                logger.warn("screen ignored: the name is empty")
+                return@execute
+            }
             props.put("\$screen_name", name.take(JsonValues.MAX_STRING_LENGTH))
             enqueueTrack("\$screen", props, at)
         }
@@ -95,7 +106,7 @@ internal class TrackerCore(
         // Visible to distinctId() right away; the event itself is built in call order on the state thread.
         if (valid && !optedOut) distinctId = id
         stateRunner.execute {
-            if (optedOut) return@execute
+            if (!recording) return@execute
             if (!valid) {
                 logger.warn("identify ignored: userId must be 1..$MAX_ID_LENGTH characters")
                 return@execute
@@ -105,7 +116,7 @@ internal class TrackerCore(
                 if (traitsJson.length() > 0) enqueue(identifyEvent(null, traitsJson, at), at)
                 return@execute
             }
-            // anonymous_id only when coming from the anonymous state; switching users without reset() omits it (§4.6).
+            // anonymous_id only when coming from the anonymous state; switching users without reset() omits it.
             val anonymousId = if (currentUser == null) state.anonymousId else null
             state.userId = id
             enqueue(identifyEvent(anonymousId, traitsJson, at), at)
@@ -115,7 +126,7 @@ internal class TrackerCore(
     fun group(groupType: String, groupKey: String, traits: Map<String, Any?>?, at: Long) {
         val traitsJson = json.properties(traits, "traits")
         stateRunner.execute {
-            if (optedOut) return@execute
+            if (!recording) return@execute
             if (!GROUP_TYPE.matches(groupType)) {
                 logger.warn("group ignored: groupType '$groupType' must match ${GROUP_TYPE.pattern}")
                 return@execute
@@ -147,6 +158,7 @@ internal class TrackerCore(
     fun register(properties: Map<String, Any?>) {
         val props = json.properties(properties, "super properties")
         stateRunner.execute {
+            if (!recording) return@execute
             val merged = state.superProperties
             props.keys().forEach { merged.put(it, props.get(it)) }
             state.superProperties = merged
@@ -159,8 +171,9 @@ internal class TrackerCore(
         state.superProperties = merged
     }
 
-    /** §8.4: new anonymous id and session; queued events keep the identity they were created with. */
+    /** New anonymous id and session; queued events keep the identity they were created with. */
     fun reset(at: Long) {
+        if (distinctId == null) return
         val newAnonymousId = newId()
         distinctId = newAnonymousId
         stateRunner.execute {
@@ -168,19 +181,29 @@ internal class TrackerCore(
             state.userId = null
             state.superProperties = JSONObject()
             state.groups = JSONObject()
-            newSession(at)
+            if (recording) newSession(at) else state.sessionId = null
         }
     }
 
-    fun optOut() = stateRunner.execute {
+    fun optOut() {
         optedOut = true
-        state.optedOut = true
-        queue.clear()
+        stateRunner.execute {
+            recording = false
+            state.optedOut = true
+            queue.clear()
+        }
     }
 
-    fun optIn() = stateRunner.execute {
+    fun optIn(at: Long) {
+        val newAnonymousId = createIdentity()
         optedOut = false
-        state.optedOut = false
+        stateRunner.execute {
+            state.optedOut = false
+            if (recording) return@execute
+            begin(at, newAnonymousId)
+            // The app is still open since before the person accepted.
+            missedOpening?.let { recordOpening(at, it) }
+        }
     }
 
     fun isOptedOut(): Boolean = optedOut
@@ -199,7 +222,9 @@ internal class TrackerCore(
     fun onForeground(at: Long, fromBackground: Boolean) = stateRunner.execute { foreground(at, fromBackground) }
 
     fun onBackground(at: Long) = stateRunner.execute {
-        if (config.trackAppLifecycle && !optedOut) {
+        missedOpening = null
+        if (!recording) return@execute
+        if (config.trackAppLifecycle) {
             enqueueTrack("\$app_backgrounded", JSONObject(), at)
         }
         lastActivityAt = at
@@ -208,16 +233,26 @@ internal class TrackerCore(
     }
 
     private fun foreground(at: Long, fromBackground: Boolean) {
+        if (!recording) {
+            missedOpening = fromBackground
+            return
+        }
         ensureSession(at)
-        if (config.trackAppLifecycle && !optedOut) {
+        recordOpening(at, fromBackground)
+    }
+
+    private fun recordOpening(at: Long, fromBackground: Boolean) {
+        missedOpening = null
+        if (config.trackAppLifecycle) {
             enqueueTrack("\$app_opened", JSONObject().put("from_background", fromBackground), at)
         }
     }
 
-    // ─── Sessions (§7) ──────────────────────────────────────────────────────
+    // ─── Sessions ───────────────────────────────────────────────────────────
 
     private fun ensureSession(at: Long) {
-        val expired = lastActivityAt == 0L || at - lastActivityAt > config.sessionTimeoutSeconds * 1000
+        // In both directions, because the phone's clock can be changed.
+        val expired = lastActivityAt == 0L || abs(at - lastActivityAt) > config.sessionTimeoutSeconds * 1000
         if (state.sessionId == null || expired) {
             newSession(at)
         }
@@ -280,11 +315,11 @@ internal class TrackerCore(
     }
 
     private fun validName(name: String): Boolean {
-        if (name.isEmpty() || name.length > MAX_NAME_LENGTH) {
-            logger.warn("track ignored: name must be 1..$MAX_NAME_LENGTH characters")
+        if (name.isBlank() || name.length > MAX_NAME_LENGTH) {
+            logger.warn("track ignored: the name is empty or longer than $MAX_NAME_LENGTH characters")
             return false
         }
-        if (name.startsWith("$") && name !in RESERVED_EVENT_NAMES) {
+        if (name.startsWith("$")) {
             logger.warn("track ignored: names starting with \$ are reserved ($name)")
             return false
         }
@@ -315,6 +350,5 @@ internal class TrackerCore(
         const val MAX_GROUP_TYPES = 5
         const val ACTIVITY_PERSIST_INTERVAL_MS = 5_000L
         val GROUP_TYPE = Regex("^[a-z][a-z0-9_]{0,49}$")
-        val RESERVED_EVENT_NAMES = setOf("\$app_installed", "\$app_updated", "\$app_opened", "\$app_backgrounded", "\$screen", "\$pageview")
     }
 }

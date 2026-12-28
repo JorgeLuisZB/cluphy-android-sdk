@@ -5,6 +5,8 @@ import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlin.random.Random
@@ -20,11 +22,19 @@ class TrackerCoreTest {
     private val context = FakeContextProvider(online = false)
     private val logger = RecordingLogger()
 
-    private fun core(configure: UxTrackerConfig.Builder.() -> Unit = {}): TrackerCore {
+    /** A state thread that hasn't run anything yet, as right after each call in a real app. */
+    private class DeferredRunner : TaskRunner {
+        private val tasks = ArrayList<() -> Unit>()
+        override fun execute(task: () -> Unit) { tasks.add(task) }
+        override fun schedule(delayMillis: Long, task: () -> Unit) = Unit
+        fun runAll() { while (tasks.isNotEmpty()) tasks.removeAt(0)() }
+    }
+
+    private fun core(stateRunner: TaskRunner = runner, configure: UxTrackerConfig.Builder.() -> Unit = {}): TrackerCore {
         val config = UxTrackerConfig.Builder("uxt_pk_test_mx_key", "https://ingest.test").flushAt(100).apply(configure).build()
         val uploader = Uploader("https://ingest.test/v1/batch", config.writeKey, LibraryInfo("uxtracker-android", "t", null),
             queue, transport, context, clock, runner, logger, Random(1))
-        return TrackerCore(config, TrackerState(store), queue, uploader, context, runner, runner, logger)
+        return TrackerCore(config, TrackerState(store), queue, uploader, context, stateRunner, runner, logger)
     }
 
     private fun queued(): List<JSONObject> = queue.peek(1_000).map { JSONObject(it.json) }
@@ -56,7 +66,7 @@ class TrackerCoreTest {
         val core = core { trackAppLifecycle(false) }
         core.start(false, clock.now)
         core.register(mapOf("plan" to "free", "app_theme" to "dark"))
-        core.track("Menu day selected", mapOf("day" to "monday", "plan" to "pro"), clock.now)
+        core.track("Order completed", mapOf("total" to 598.5, "plan" to "pro"), clock.now)
 
         val event = queued().single()
         assertEquals("track", event.getString("type"))
@@ -97,7 +107,7 @@ class TrackerCoreTest {
         core.start(false, clock.now)
         core.identify("user_1", null, clock.now)
         core.register(mapOf("plan" to "pro"))
-        core.group("clinic", "c1", null, clock.now)
+        core.group("company", "c1", null, clock.now)
         core.track("Before", null, clock.now)
         val before = queued().last()
 
@@ -117,17 +127,17 @@ class TrackerCoreTest {
     fun groupsAreAttachedToLaterTrackEvents() {
         val core = core { trackAppLifecycle(false) }
         core.start(false, clock.now)
-        core.group("clinic", "clinic_417", mapOf("name" to "Centro"), clock.now)
+        core.group("company", "company_417", mapOf("name" to "Acme"), clock.now)
         core.track("Viewed", null, clock.now)
-        core.unsetGroup("clinic")
+        core.unsetGroup("company")
         core.track("Viewed again", null, clock.now)
-        core.group("Clinic", "bad", null, clock.now)
+        core.group("Company", "bad", null, clock.now)
 
         val events = queued()
         assertEquals(3, events.size)
-        assertEquals("clinic", events[0].getString("group_type"))
-        assertEquals("Centro", events[0].getJSONObject("traits").getString("name"))
-        assertEquals("clinic_417", events[1].getJSONObject("groups").getString("clinic"))
+        assertEquals("company", events[0].getString("group_type"))
+        assertEquals("Acme", events[0].getJSONObject("traits").getString("name"))
+        assertEquals("company_417", events[1].getJSONObject("groups").getString("company"))
         assertFalse(events[2].has("groups"))
     }
 
@@ -170,6 +180,20 @@ class TrackerCoreTest {
     }
 
     @Test
+    fun aClockThatGoesBackStartsAnotherSession() {
+        val core = core { trackAppLifecycle(false) }
+        core.start(true, clock.now)
+        core.track("A", null, clock.now)
+        core.onBackground(clock.now)
+        clock.now -= 24 * 3_600_000L
+        core.onForeground(clock.now, fromBackground = true)
+        core.track("B", null, clock.now)
+
+        val sessions = queued().map { it.getString("session_id") }
+        assertNotEquals(sessions[0], sessions[1])
+    }
+
+    @Test
     fun optOutDropsEverythingAndIsRemembered() {
         val core = core()
         core.start(false, clock.now)
@@ -182,17 +206,101 @@ class TrackerCoreTest {
         assertTrue(core().apply { start(true, clock.now) }.isOptedOut())
         assertEquals(0, queue.count())
 
-        core.optIn()
+        core.optIn(clock.now)
         core.track("Back", null, clock.now)
         assertEquals(listOf("Back"), names())
     }
 
     @Test
-    fun optOutByDefaultWaitsForOptIn() {
+    fun nothingIsStoredBeforeThePersonAccepts() {
+        queue.add("{}") // from an earlier version of the app that didn't ask
         val core = core { optOutByDefault(true) }
         core.start(true, clock.now)
         core.track("Nope", null, clock.now)
+        core.identify("user_1", null, clock.now)
+        core.register(mapOf("plan" to "pro"))
+        core.group("company", "c1", null, clock.now)
+        core.reset(clock.now)
+        core.onBackground(clock.now)
+
         assertEquals(0, queue.count())
+        assertNull(core.distinctId)
+        val state = TrackerState(store)
+        assertEquals(listOf(null, null, null, null), listOf(state.distinctId, state.sessionId, state.lastActivityAt, state.lastAppVersion))
+        assertEquals(listOf(0, 0), listOf(state.superProperties.length(), state.groups.length()))
+    }
+
+    @Test
+    fun acceptingRecordsTheInstallationAndTheAppThatIsOpen() {
+        val core = core { optOutByDefault(true) }
+        core.start(true, clock.now)
+        core.optIn(clock.now)
+        val accepted = core.distinctId
+        core.optIn(clock.now)
+        core.track("Order completed", null, clock.now)
+        assertEquals(listOf("\$app_installed", "\$app_opened", "Order completed"), names())
+        assertEquals(setOf(accepted), queued().map { it.getString("distinct_id") }.toSet())
+
+        queue.clear()
+        core { optOutByDefault(true) }.start(true, clock.now)
+        assertEquals(listOf("\$app_opened"), names())
+    }
+
+    @Test
+    fun acceptingAgainDoesNotCountTheSameOpeningTwice() {
+        val core = core()
+        core.start(true, clock.now)
+        core.optOut()
+        core.optIn(clock.now)
+        assertEquals(0, queue.count())
+
+        core.optOut()
+        core.onBackground(clock.now)
+        core.optIn(clock.now) // from a push, for example: the app isn't open
+        assertEquals(0, queue.count())
+
+        core.optOut()
+        core.onForeground(clock.now, fromBackground = true)
+        core.optIn(clock.now)
+        assertEquals(listOf("\$app_opened"), names())
+    }
+
+    @Test
+    fun optOutIsVisibleAtOnceAndIgnoresWhatComesAfter() {
+        val late = DeferredRunner()
+        val core = core(late)
+        core.start(false, clock.now)
+        core.track("Before", null, clock.now)
+        val anonymous = core.distinctId
+
+        core.optOut()
+        assertTrue(core.isOptedOut())
+        core.identify("user_1", null, clock.now)
+        core.register(mapOf("plan" to "pro"))
+        core.track("While out", null, clock.now)
+        assertEquals(anonymous, core.distinctId)
+        core.optIn(clock.now)
+        assertFalse(core.isOptedOut())
+        core.track("Back", null, clock.now)
+
+        late.runAll()
+        assertEquals(listOf("Back"), names())
+        assertEquals(anonymous, queued().single().getString("distinct_id"))
+        assertFalse(queued().single().getJSONObject("properties").has("plan"))
+    }
+
+    @Test
+    fun resettingWhileOptedOutForgetsThePersonToo() {
+        val core = core { trackAppLifecycle(false) }
+        core.start(false, clock.now)
+        val anonymous = core.distinctId
+        core.identify("user_1", null, clock.now)
+        core.optOut()
+        core.reset(clock.now)
+        core.optIn(clock.now)
+        core.identify("user_2", null, clock.now)
+
+        assertNotEquals(anonymous, queued().single().getString("anonymous_id"))
     }
 
     @Test
@@ -200,13 +308,16 @@ class TrackerCoreTest {
         val core = core { trackAppLifecycle(false) }
         core.start(false, clock.now)
         core.track("", null, clock.now)
+        core.track("   ", null, clock.now)
+        core.screen(" ", null, clock.now)
         core.track("\$purchase", null, clock.now)
+        core.track("\$screen", null, clock.now)
         core.track("x".repeat(201), null, clock.now)
         core.identify("  ", null, clock.now)
         core.track("Too big", mapOf("a" to "x".repeat(8000), "b" to "x".repeat(8000), "c" to "x".repeat(8000), "d" to "x".repeat(8000), "e" to "x".repeat(8000)), clock.now)
 
         assertEquals(0, queue.count())
-        assertEquals(5, logger.warnings.size)
+        assertEquals(8, logger.warnings.size)
     }
 
     @Test
@@ -259,21 +370,15 @@ class TrackerCoreTest {
 
     @Test
     fun theIdentityIsReadableAsSoonAsStartReturns() {
-        // A state thread that hasn't run anything yet, as right after initialize in a real app.
-        val deferred = object : TaskRunner {
-            val tasks = ArrayList<() -> Unit>()
-            override fun execute(task: () -> Unit) { tasks.add(task) }
-            override fun schedule(delayMillis: Long, task: () -> Unit) = Unit
-        }
-        val config = UxTrackerConfig.Builder("uxt_pk_test_mx_key", "https://ingest.test").optOutByDefault(true).build()
-        val uploader = Uploader("https://ingest.test/v1/batch", config.writeKey, LibraryInfo("t", "t", null), queue, transport, context, clock, runner, logger)
-        val core = TrackerCore(config, TrackerState(store), queue, uploader, context, deferred, runner, logger)
-
+        val late = DeferredRunner()
+        val core = core(late)
         core.start(false, clock.now)
         val early = core.distinctId
-        assertTrue(early != null && core.isOptedOut())
+        assertNotNull(early)
 
-        deferred.tasks.toList().forEach { it() }
+        late.runAll()
         assertEquals(early, TrackerState(store).anonymousId)
+        store.putString("opted_out", "true")
+        assertTrue(core(late).apply { start(false, clock.now) }.isOptedOut())
     }
 }

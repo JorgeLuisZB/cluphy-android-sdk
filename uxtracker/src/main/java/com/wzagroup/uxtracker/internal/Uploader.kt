@@ -6,7 +6,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.random.Random
 
 /**
- * Sends the queue in FIFO batches and applies the protocol's response rules (§5.1) and retry policy (§10.4).
+ * Sends the queue in FIFO batches and applies the rules for the answers and the retries.
  * Events leave the queue only when UxTracker itself says so: any other answer keeps them for a later try.
  * All methods run on the upload [TaskRunner], one request at a time.
  */
@@ -91,7 +91,7 @@ internal class Uploader(
                 false
             }
             (response.status == 400 || response.status == 415) && refused -> {
-                // Malformed batch: retrying can't fix it (§5.1).
+                // Malformed batch: retrying can't fix it.
                 logger.error("Server rejected a batch of ${batch.size} events (${response.status}): ${response.body}")
                 queue.remove(batch.map { it.id })
                 true
@@ -119,7 +119,7 @@ internal class Uploader(
         }
     }
 
-    /** Up to [maxBatchEvents] events and well under the 1 MB body limit (§3.2). */
+    /** Up to [maxBatchEvents] events and well under the 1 MB body limit. */
     private fun nextBatch(): List<QueuedEvent> {
         val candidates = queue.peek(maxBatchEvents)
         var bytes = ENVELOPE_OVERHEAD_BYTES
@@ -133,7 +133,7 @@ internal class Uploader(
         return batch
     }
 
-    /** `sent_at` is fresh on every attempt, retries included (§3.1). */
+    /** `sent_at` is fresh on every attempt, retries included. */
     private fun envelope(batch: List<QueuedEvent>, now: Long): String =
         batch.joinToString(separator = ",", prefix = "{\"sent_at\":\"${Iso8601.format(now)}\",\"events\":[", postfix = "]}") { it.json }
 
@@ -142,7 +142,7 @@ internal class Uploader(
         "X-UxTracker-Library" to library.header,
     )
 
-    /** Exponential backoff with full jitter: random(0, min(300, 2^attempt)) seconds (§10.4). */
+    /** Exponential backoff with full jitter: random(0, min(300, 2^attempt)) seconds. */
     private fun backOff(now: Long) {
         attempt++
         val capSeconds = minOf(MAX_BACKOFF_SECONDS, 1L shl minOf(attempt, 30))

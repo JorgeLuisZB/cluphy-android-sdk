@@ -20,7 +20,7 @@ import com.wzagroup.uxtracker.internal.Uploader
  *
  * ```kotlin
  * UxTracker.initialize(this, UxTrackerConfig.Builder(writeKey, serverUrl).build())
- * UxTracker.track("Menu day selected", mapOf("day" to "monday"))
+ * UxTracker.track("Order completed", mapOf("total" to 598.0))
  * ```
  *
  * Every method returns immediately and never throws. Calls made before [initialize] are kept (up to 1,000)
@@ -40,6 +40,7 @@ public object UxTracker {
     @JvmStatic
     public val version: String get() = BuildConfig.SDK_VERSION
 
+    /** Starts the SDK. Only the first call counts, and a wrong [config] is logged as an error and starts nothing. */
     @JvmStatic
     public fun initialize(context: Context, config: UxTrackerConfig) {
         val logger = AndroidLogger(config.debug)
@@ -84,7 +85,7 @@ public object UxTracker {
         }
     }
 
-    /** Records an action. Names starting with `$` are reserved. */
+    /** Records an action. Names have up to 200 characters, and those starting with `$` are reserved. */
     @JvmStatic
     @JvmOverloads
     public fun track(name: String, properties: Map<String, Any?>? = null) {
@@ -108,7 +109,7 @@ public object UxTracker {
         call { it.identify(userId, traits, at) }
     }
 
-    /** Puts the user in a group (company, team, clinic…); later events carry the membership. */
+    /** Puts the user in a group (company, team, store…); later events carry the membership. */
     @JvmStatic
     @JvmOverloads
     public fun group(groupType: String, groupKey: String, traits: Map<String, Any?>? = null) {
@@ -116,6 +117,7 @@ public object UxTracker {
         call { it.group(groupType, groupKey, traits, at) }
     }
 
+    /** Takes the user out of a group: later events don't carry it. */
     @JvmStatic
     public fun unsetGroup(groupType: String) {
         call { it.unsetGroup(groupType) }
@@ -127,6 +129,7 @@ public object UxTracker {
         call { it.register(properties) }
     }
 
+    /** Removes one super property. */
     @JvmStatic
     public fun unregister(key: String) {
         call { it.unregister(key) }
@@ -152,21 +155,30 @@ public object UxTracker {
         call { it.optOut() }
     }
 
+    /**
+     * Starts recording again, or for the first time with [UxTrackerConfig.optOutByDefault]. What was called while opted
+     * out is lost: call [identify], [group] and [register] again.
+     */
     @JvmStatic
     public fun optIn() {
-        call { it.optIn() }
+        val at = SystemClock.nowMillis()
+        call { it.optIn(at) }
     }
 
+    /** Whether nothing is being recorded because of [optOut] or [UxTrackerConfig.optOutByDefault]. False before [initialize]. */
     @JvmStatic
     public fun isOptedOut(): Boolean = core?.isOptedOut() ?: false
 
-    /** The current distinct id: the user id after [identify], otherwise the anonymous id. Null before initialization completes. */
+    /**
+     * The current distinct id: the user id after [identify], otherwise the anonymous id. Null before [initialize], and
+     * until the person accepts with [UxTrackerConfig.optOutByDefault].
+     */
     @JvmStatic
     public fun distinctId(): String? = core?.distinctId
 
     /**
-     * For SDK wrappers (Flutter, React Native): reports the wrapper as `context.library` with this SDK as
-     * `library.core` (§10.6). Must be called before [initialize].
+     * For SDKs that wrap this one, like the Flutter SDK: reports the wrapper as `context.library` with this SDK as
+     * `library.core`. Must be called before [initialize].
      */
     @JvmStatic
     public fun setWrapper(name: String, version: String) {

@@ -18,7 +18,7 @@ internal data class LibraryInfo(val name: String, val version: String, val core:
 
 internal data class AppVersion(val version: String?, val build: String?)
 
-/** Automatically collected `context` (§4.4) and device state the SDK needs. */
+/** Automatically collected `context` and device state the SDK needs. */
 internal interface ContextProvider {
     /** A fresh copy each call: events keep the context of the moment they were created. */
     fun context(): JSONObject
@@ -70,7 +70,8 @@ internal class AndroidContextProvider(context: Context, private val library: Lib
 
     override fun context(): JSONObject {
         val context = JSONObject(staticContext.toString())
-        context.put("locale", Locale.getDefault().toLanguageTag())
+        // Without what the person changed in the settings, such as the first day of the week: es-MX-u-fw-mon.
+        context.put("locale", Locale.getDefault().toLanguageTag().substringBefore("-u-"))
         context.put("timezone", TimeZone.getDefault().id)
         network()?.let { context.put("network", it) }
         return context
@@ -88,7 +89,7 @@ internal class AndroidContextProvider(context: Context, private val library: Lib
         }
     }
 
-    /** Only when the host app already holds ACCESS_NETWORK_STATE; the SDK never asks for permissions (§4.4). */
+    /** Only when the host app already holds ACCESS_NETWORK_STATE; the SDK never asks for permissions. */
     private fun network(): JSONObject? {
         val manager = connectivityManager() ?: return null
         @Suppress("DEPRECATION")
