@@ -7,7 +7,7 @@ import android.database.sqlite.SQLiteOpenHelper
 
 internal data class QueuedEvent(val id: Long, val json: String)
 
-/** Durable FIFO of serialized events (ingestion protocol §10.3). */
+/** Durable FIFO of serialized events. */
 internal interface EventQueue {
     fun add(json: String)
     fun peek(limit: Int): List<QueuedEvent>

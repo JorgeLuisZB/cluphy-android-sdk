@@ -1,10 +1,10 @@
 package com.wzagroup.uxtracker
 
 /**
- * SDK configuration (ingestion protocol §10.1). Build it with [Builder]:
+ * SDK configuration. Build it with [Builder]:
  *
  * ```kotlin
- * val config = UxTrackerConfig.Builder(writeKey = "uxt_pk_live_mx_…", serverUrl = "https://ingest.mx.example.com")
+ * val config = UxTrackerConfig.Builder(writeKey = "uxt_pk_live_mx_…", serverUrl = "https://uxtracker.example.com/mx")
  *     .debug(BuildConfig.DEBUG)
  *     .build()
  * ```
@@ -14,7 +14,7 @@ public class UxTrackerConfig private constructor(builder: Builder) {
     /** Project write key (`uxt_pk_…`). Public by design: it can only send data. */
     public val writeKey: String = builder.writeKey.trim()
 
-    /** Ingestion host of the project's region. `https://` is required unless [debug] is on. */
+    /** Address of the project's region. `https://` is required unless [debug] is on. */
     public val serverUrl: String = builder.serverUrl.trim().trimEnd('/')
 
     /** Seconds between automatic flushes. Minimum 5. */
@@ -32,7 +32,7 @@ public class UxTrackerConfig private constructor(builder: Builder) {
     /** Sends `$app_installed`, `$app_updated`, `$app_opened` and `$app_backgrounded` automatically. */
     public val trackAppLifecycle: Boolean = builder.trackAppLifecycle
 
-    /** Starts opted out until [UxTracker.optIn] is called, for apps that ask for consent first. */
+    /** Stores and sends nothing until [UxTracker.optIn] is called, for apps that ask for consent first. */
     public val optOutByDefault: Boolean = builder.optOutByDefault
 
     /** Verbose logging under the `UxTracker` tag, and allows `http://` servers for local development. */

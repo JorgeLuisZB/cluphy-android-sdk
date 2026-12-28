@@ -63,7 +63,7 @@ class LifecycleTrackerTest {
 
     @Test
     fun initializedAfterTheActivityStartedStillSeesTheBackground() {
-        // Flutter/React Native: the activity is already visible when the SDK starts.
+        // Flutter: the activity is already visible when the SDK starts.
         val activity = Robolectric.buildActivity(Activity::class.java).setup()
         val tracker = LifecycleTracker(core, clock)
         tracker.register(app)

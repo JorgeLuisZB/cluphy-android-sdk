@@ -15,7 +15,7 @@ import kotlin.test.assertTrue
  * Sends real events through the public API to a running UxTracker backend. Skipped unless
  * UXTRACKER_E2E_SERVER_URL and UXTRACKER_E2E_WRITE_KEY are set, e.g.:
  *
- *     UXTRACKER_E2E_SERVER_URL=http://localhost:7002 UXTRACKER_E2E_WRITE_KEY=uxt_pk_test_mx_… \
+ *     UXTRACKER_E2E_SERVER_URL=http://localhost:9001 UXTRACKER_E2E_WRITE_KEY=uxt_pk_test_mx_… \
  *         ./gradlew :uxtracker:testDebugUnitTest --tests '*LiveBackendTest*'
  */
 @RunWith(RobolectricTestRunner::class)
@@ -33,11 +33,11 @@ class LiveBackendTest {
         UxTracker.initialize(app, UxTrackerConfig.Builder(writeKey!!, serverUrl!!).debug(true).build())
 
         UxTracker.register(mapOf("app_theme" to "dark"))
-        UxTracker.track("Menu day selected", mapOf("day" to "monday", "menu_id" to 1234, "tags" to listOf("vegan")))
+        UxTracker.track("Order completed", mapOf("order_number" to 1234, "total" to 598.5, "tags" to listOf("gift")))
         UxTracker.screen("Dashboard")
         UxTracker.identify("android_e2e_user", mapOf("plan" to "premium"))
-        UxTracker.group("clinic", "clinic_417", mapOf("name" to "Clínica Centro"))
-        UxTracker.track("Plan day selected", mapOf("day" to 3))
+        UxTracker.group("company", "company_417", mapOf("name" to "Compañía Centro"))
+        UxTracker.track("Invoice downloaded", mapOf("pages" to 3))
 
         val done = CountDownLatch(1)
         UxTracker.flush { done.countDown() }
