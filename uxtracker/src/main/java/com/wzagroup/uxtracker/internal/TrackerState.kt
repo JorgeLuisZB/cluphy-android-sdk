@@ -2,7 +2,7 @@ package com.wzagroup.uxtracker.internal
 
 import org.json.JSONObject
 
-/** Persisted identity, session and preferences (§7, §8, §9, §10.2). Accessed only on the state thread. */
+/** Persisted identity, session and preferences. Accessed only on the state thread. */
 internal class TrackerState(private val store: KeyValueStore) {
 
     var anonymousId: String?

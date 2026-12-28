@@ -15,7 +15,7 @@ internal interface HttpTransport {
     fun post(url: String, headers: Map<String, String>, json: String): HttpResponse
 }
 
-/** HttpURLConnection, not OkHttp: the SDK adds no dependencies to host apps. Bodies are gzipped (§2). */
+/** HttpURLConnection, not OkHttp: the SDK adds no dependencies to host apps. Bodies are gzipped. */
 internal class HttpUrlConnectionTransport : HttpTransport {
 
     override fun post(url: String, headers: Map<String, String>, json: String): HttpResponse {
@@ -24,7 +24,7 @@ internal class HttpUrlConnectionTransport : HttpTransport {
             send(url, headers, body)
         } catch (e: IOException) {
             // Android reuses kept-alive connections the server may already have closed ("unexpected end of stream").
-            // Retrying once on a new connection is safe: the server deduplicates events by event_id (§5.2).
+            // Retrying once on a new connection is safe: the server deduplicates events by event_id.
             if (!isStaleConnection(e)) throw e
             send(url, headers, body)
         }
@@ -37,7 +37,7 @@ internal class HttpUrlConnectionTransport : HttpTransport {
             connection.connectTimeout = 10_000
             connection.readTimeout = 15_000
             connection.doOutput = true
-            connection.instanceFollowRedirects = false // §2.3: never follow to another host
+            connection.instanceFollowRedirects = false // never follow to another host
             connection.setRequestProperty("Content-Type", "application/json; charset=utf-8")
             connection.setRequestProperty("Content-Encoding", "gzip")
             headers.forEach { (name, value) -> connection.setRequestProperty(name, value) }

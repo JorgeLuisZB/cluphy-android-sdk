@@ -8,9 +8,8 @@ import android.os.Bundle
 /**
  * Foreground/background from activity callbacks, with no androidx dependency. Callbacks run on the main thread.
  *
- * The SDK may be initialized after an activity already started (Flutter and React Native initialize from their
- * runtime), so a process that is visible at registration counts as one "assumed" visible activity until real
- * callbacks take over.
+ * The SDK may be initialized after an activity already started (Flutter does it from its runtime), so a process that
+ * is visible at registration counts as one "assumed" visible activity until real callbacks take over.
  */
 internal class LifecycleTracker(private val core: TrackerCore, private val clock: Clock) : Application.ActivityLifecycleCallbacks {
 

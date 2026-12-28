@@ -1,6 +1,7 @@
 package com.wzagroup.uxtracker.internal
 
 import android.app.Application
+import android.net.Uri
 import androidx.test.core.app.ApplicationProvider
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -9,6 +10,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import java.util.Locale
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
@@ -63,5 +65,24 @@ class AndroidComponentsTest {
         // Each call is a copy.
         provider.context().put("locale", "changed")
         assertTrue(provider.context().getString("locale") != "changed")
+    }
+
+    @Test
+    fun theLocaleIsOnlyTheLanguageAndTheCountry() {
+        val before = Locale.getDefault()
+        try {
+            // What Android 14 answers when the person chose which day starts the week.
+            Locale.setDefault(Locale.forLanguageTag("es-MX-u-fw-mon"))
+            val context = AndroidContextProvider(app, LibraryInfo("uxtracker-android", "1.0.0", null)).context()
+            assertEquals("es-MX", context.getString("locale"))
+        } finally {
+            Locale.setDefault(before)
+        }
+    }
+
+    @Test
+    fun androidAddressesAreSentAsText() {
+        val properties = JsonValues(RecordingLogger()).properties(mapOf("link" to Uri.parse("https://example.com/a")), "properties")
+        assertEquals("https://example.com/a", properties.getString("link"))
     }
 }
