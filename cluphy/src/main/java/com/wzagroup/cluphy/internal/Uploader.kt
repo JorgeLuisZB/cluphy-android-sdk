@@ -1,0 +1,182 @@
+package com.wzagroup.cluphy.internal
+
+import org.json.JSONObject
+import java.io.IOException
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.random.Random
+
+/**
+ * Sends the queue in FIFO batches and applies the rules for the answers and the retries.
+ * Events leave the queue only when Cluphy itself says so: any other answer keeps them for a later try.
+ * All methods run on the upload [TaskRunner], one request at a time.
+ */
+internal class Uploader(
+    private val batchUrl: String,
+    private val writeKey: String,
+    private val library: LibraryInfo,
+    private val queue: EventQueue,
+    private val transport: HttpTransport,
+    private val contextProvider: ContextProvider,
+    private val clock: Clock,
+    private val runner: TaskRunner,
+    private val logger: Logger,
+    private val random: Random = Random.Default,
+) {
+    private var attempt = 0
+    private var notBeforeMillis = 0L
+    private var retryScheduled = false
+    private var maxBatchEvents = MAX_BATCH_EVENTS
+    private val disabled = AtomicBoolean(false)
+
+    val isDisabled: Boolean get() = disabled.get()
+
+    /** Sends batches until the queue is empty or a request can't succeed now. */
+    fun flush() {
+        while (true) {
+            if (disabled.get()) return
+            val now = clock.nowMillis()
+            if (now < notBeforeMillis) {
+                scheduleRetry(notBeforeMillis - now)
+                return
+            }
+            if (!contextProvider.isOnline()) {
+                logger.debug("Offline; keeping ${queue.count()} events for later")
+                return
+            }
+
+            val batch = nextBatch()
+            if (batch.isEmpty()) {
+                maxBatchEvents = MAX_BATCH_EVENTS
+                return
+            }
+
+            val response = try {
+                transport.post(batchUrl, headers(), envelope(batch, now))
+            } catch (e: IOException) {
+                logger.debug("Network error sending ${batch.size} events: ${e.message}")
+                backOff(now)
+                return
+            }
+
+            if (!handle(response, batch, now)) return
+        }
+    }
+
+    /** @return true to keep sending */
+    private fun handle(response: HttpResponse, batch: List<QueuedEvent>, now: Long): Boolean {
+        val body = jsonOrNull(response.body)
+        val refused = body?.optJSONObject("error")?.has("code") == true
+        return when {
+            response.status == 200 && body?.opt("accepted") is Number -> {
+                queue.remove(batch.map { it.id })
+                attempt = 0
+                // After a 413 split, grow back so a large backlog isn't sent one event at a time.
+                maxBatchEvents = minOf(MAX_BATCH_EVENTS, maxBatchEvents * 2)
+                logRejections(body)
+                true
+            }
+            // Smaller batches lose nothing, whoever refused this one.
+            response.status == 413 && batch.size > 1 -> {
+                maxBatchEvents = batch.size / 2
+                true
+            }
+            response.status == 413 && refused -> {
+                logger.warn("Dropping an event the server refuses as too large")
+                queue.remove(batch.map { it.id })
+                true
+            }
+            (response.status == 401 || response.status == 403) && refused -> {
+                disabled.set(true)
+                logger.error("Server refused the write key (${response.status}): ${response.body}. Sending stops until the app restarts; events are kept.")
+                false
+            }
+            (response.status == 400 || response.status == 415) && refused -> {
+                // Malformed batch: retrying can't fix it.
+                logger.error("Server rejected a batch of ${batch.size} events (${response.status}): ${response.body}")
+                queue.remove(batch.map { it.id })
+                true
+            }
+            response.status == 429 -> {
+                val waitSeconds = (response.retryAfterSeconds ?: DEFAULT_RETRY_AFTER_SECONDS).coerceIn(1, MAX_RETRY_AFTER_SECONDS)
+                notBeforeMillis = now + waitSeconds * 1000
+                logger.debug("Rate limited; retrying in ${waitSeconds}s")
+                scheduleRetry(waitSeconds * 1000)
+                false
+            }
+            response.status in 500..599 -> {
+                backOff(now)
+                false
+            }
+            else -> {
+                // A wrong serverUrl, or a proxy or a Wi-Fi sign-in page that answered instead of Cluphy.
+                // Only the first one is logged as an error, not every retry.
+                if (attempt == 0) {
+                    logger.error("The answer (${response.status}) isn't from Cluphy's ingestion endpoint. Check serverUrl: $batchUrl. Events are kept.")
+                }
+                backOff(now)
+                false
+            }
+        }
+    }
+
+    /** Up to [maxBatchEvents] events and well under the 1 MB body limit. */
+    private fun nextBatch(): List<QueuedEvent> {
+        val candidates = queue.peek(maxBatchEvents)
+        var bytes = ENVELOPE_OVERHEAD_BYTES
+        val batch = ArrayList<QueuedEvent>(candidates.size)
+        for (event in candidates) {
+            val size = event.json.toByteArray(Charsets.UTF_8).size + 1 // plus the comma
+            if (batch.isNotEmpty() && bytes + size > MAX_BODY_BYTES) break
+            bytes += size
+            batch.add(event)
+        }
+        return batch
+    }
+
+    /** `sent_at` is fresh on every attempt, retries included. */
+    private fun envelope(batch: List<QueuedEvent>, now: Long): String =
+        batch.joinToString(separator = ",", prefix = "{\"sent_at\":\"${Iso8601.format(now)}\",\"events\":[", postfix = "]}") { it.json }
+
+    private fun headers() = mapOf(
+        "X-Cluphy-Key" to writeKey,
+        "X-Cluphy-Library" to library.header,
+    )
+
+    /** Exponential backoff with full jitter: random(0, min(300, 2^attempt)) seconds. */
+    private fun backOff(now: Long) {
+        attempt++
+        val capSeconds = minOf(MAX_BACKOFF_SECONDS, 1L shl minOf(attempt, 30))
+        val delayMillis = (random.nextDouble() * capSeconds * 1000).toLong()
+        notBeforeMillis = now + delayMillis
+        logger.debug("Send failed (attempt $attempt); retrying in ${delayMillis}ms")
+        scheduleRetry(delayMillis)
+    }
+
+    private fun scheduleRetry(delayMillis: Long) {
+        if (retryScheduled) return
+        retryScheduled = true
+        runner.schedule(maxOf(delayMillis, 0)) {
+            retryScheduled = false
+            flush()
+        }
+    }
+
+    private fun jsonOrNull(body: String?): JSONObject? = body?.let { runCatching { JSONObject(it) }.getOrNull() }
+
+    private fun logRejections(body: JSONObject) {
+        val rejected = body.optJSONArray("rejected") ?: return
+        for (i in 0 until rejected.length()) {
+            val item = rejected.optJSONObject(i) ?: continue
+            logger.warn("Server rejected event ${item.optString("event_id")}: ${item.optString("code")} (${item.optString("message")})")
+        }
+    }
+
+    companion object {
+        const val MAX_BATCH_EVENTS = 100
+        const val MAX_BODY_BYTES = 900_000
+        const val ENVELOPE_OVERHEAD_BYTES = 64
+        const val MAX_BACKOFF_SECONDS = 300L
+        const val DEFAULT_RETRY_AFTER_SECONDS = 60L
+        const val MAX_RETRY_AFTER_SECONDS = 3_600L
+    }
+}

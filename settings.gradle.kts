@@ -19,5 +19,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "uxtracker-android-sdk"
-include(":uxtracker")
+rootProject.name = "cluphy-android-sdk"
+include(":cluphy")
