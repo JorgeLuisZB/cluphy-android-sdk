@@ -117,8 +117,8 @@ Google asks you to declare what the SDKs of your app collect. This is what Cluph
 ## Behaviour
 
 - Events are written to a SQLite queue on a background thread and sent gzipped in batches of up to 100.
-- Sending happens every `flushIntervalSeconds`, when `flushAt` events are queued, and when the app goes to
-  the background.
+- Sending happens when the app opens, every `flushIntervalSeconds`, when `flushAt` events are queued, and when the
+  app goes to the background.
 - Server errors and network failures retry with exponential backoff (up to 5 minutes); `429` waits for
   `Retry-After`; an invalid key stops sending until the next launch without deleting events.
 - Events leave the queue only when Cluphy itself answers that it received or refused them. Any other answer, such

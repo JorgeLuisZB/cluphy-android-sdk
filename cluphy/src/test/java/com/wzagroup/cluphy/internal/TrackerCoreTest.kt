@@ -38,6 +38,10 @@ class TrackerCoreTest {
     }
 
     private fun queued(): List<JSONObject> = queue.peek(1_000).map { JSONObject(it.json) }
+    private fun sentNames() = transport.requests.indices.flatMap { request ->
+        val events = transport.eventsOf(request)
+        (0 until events.length()).map { events.getJSONObject(it).getString("name") }
+    }
     private fun names() = queued().map { if (it.getString("type") == "track") it.getString("name") else it.getString("type") }
 
     @Test
@@ -364,8 +368,45 @@ class TrackerCoreTest {
         core.onBackground(clock.now)
 
         assertEquals(0, queue.count())
-        val sent = transport.requests.flatMap { r -> (0 until r.body.getJSONArray("events").length()).map { r.body.getJSONArray("events").getJSONObject(it).getString("name") } }
-        assertEquals(listOf("\$app_installed", "\$app_opened", "\$app_backgrounded"), sent)
+        assertEquals(listOf("\$app_installed", "\$app_opened", "\$app_backgrounded"), sentNames())
+    }
+
+    @Test
+    fun openingTheAppSends() {
+        context.online = true
+        val core = core()
+        core.start(false, clock.now)
+        core.onForeground(clock.now, fromBackground = false)
+        assertEquals(listOf("\$app_installed", "\$app_opened"), sentNames())
+
+        core.onBackground(clock.now)
+        transport.requests.clear()
+        core.onForeground(clock.now, fromBackground = true)
+        assertEquals(listOf("\$app_opened"), sentNames())
+    }
+
+    @Test
+    fun acceptingWhileTheAppIsOpenSends() {
+        context.online = true
+        val core = core { optOutByDefault(true) }
+        core.start(true, clock.now)
+        assertEquals(0, transport.requests.size)
+
+        core.optIn(clock.now)
+        assertEquals(listOf("\$app_installed", "\$app_opened"), sentNames())
+    }
+
+    @Test
+    fun openingTheAppDoesNotSkipTheWaitAfterAnError() {
+        context.online = true
+        transport.respond(429, retryAfter = 60)
+        val core = core()
+        core.start(true, clock.now)
+        core.onForeground(clock.now, fromBackground = true)
+        assertEquals(1, transport.requests.size)
+
+        runner.advance(60_000)
+        assertEquals(0, queue.count())
     }
 
     @Test

@@ -246,6 +246,7 @@ internal class TrackerCore(
         if (config.trackAppLifecycle) {
             enqueueTrack("\$app_opened", JSONObject().put("from_background", fromBackground), at)
         }
+        requestFlush()
     }
 
     // ─── Sessions ───────────────────────────────────────────────────────────
